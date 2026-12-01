@@ -464,9 +464,575 @@ pub fn verify_and_sign_payment(
     serde_json::to_string(&out).map_err(|e| format!("serialize sigs: {e}"))
 }
 
+/// The hash a poll carries of its proposal text (`Poll::text_hash`), computed **on the device**
+/// from the bytes a service handed over (hex), so the screen shows a proposal only if it is the
+/// text the poll was defined with.
+#[wasm_bindgen]
+pub fn poll_text_hash(text_hex: &str) -> Result<String, String> {
+    let bytes = hex::decode(text_hex.trim()).map_err(|_| "text_hex is not valid hex".to_string())?;
+    Ok(hex::encode(kaspa_shielded_core::vote::text_hash(&bytes)))
+}
+
+/// Make a poll definition **on the device** from what its maker typed and the snapshot facts a
+/// vote service offered (`GET /snapshot`). Returns the poll's bytes (hex), valid by the poll's
+/// own rules; the caller shows [`poll_info`] of them before anything is announced.
+///
+/// `spec_json`: `{snapshot: {block, daa, leaves, root, nullifiers, spent_hash}, title, choices,
+/// open_daa, close_daa (null: never closes), min_weight_sompi, text_hex?, revote, hold ("none",
+/// "close", "unspent" or a DAA score), any_anchor, reveal_until?, quorum_sompi?, roll?}`; amounts
+/// are decimal strings. With `roll` (a voter roll's id, hex) the poll is voted from that roll's
+/// pool and `snapshot` holds the pool's facts (the service's `GET /rolls/:id/snapshot`). The
+/// snapshot facts are the service's word: a poll made from wrong ones is refused by every
+/// counter that checks it.
+#[wasm_bindgen]
+pub fn make_poll(network: &str, spec_json: &str) -> Result<String, String> {
+    use kaspa_shielded_core::vote::{Hold, Poll, Setup, NEVER};
+    let genesis = match network {
+        "mainnet" => MAINNET_GENESIS,
+        other => return Err(format!("unknown network {other}; only mainnet is pinned for on-device verification")),
+    };
+    let v: serde_json::Value = serde_json::from_str(spec_json).map_err(|e| format!("bad poll spec: {e}"))?;
+    let h32 = |x: &serde_json::Value, what: &str| -> Result<[u8; 32], String> {
+        x.as_str().and_then(|t| hex::decode(t.trim()).ok()).and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok()).ok_or_else(|| format!("{what} is not 32 bytes of hex"))
+    };
+    let num = |x: &serde_json::Value, what: &str| -> Result<u64, String> { x.as_u64().ok_or_else(|| format!("{what} is not a whole number")) };
+    let amount = |x: &serde_json::Value, what: &str| -> Result<u64, String> {
+        match x {
+            serde_json::Value::Null => Ok(0),
+            x => x.as_str().and_then(|t| t.trim().parse::<u64>().ok()).ok_or_else(|| format!("{what} is not an amount in sompi")),
+        }
+    };
+    let snap = &v["snapshot"];
+    let hold = match &v["hold"] {
+        serde_json::Value::Null => Hold::None,
+        x if x == "none" => Hold::None,
+        x if x == "close" => Hold::UntilClose,
+        x if x == "unspent" => Hold::WhileUnspent,
+        x => Hold::UntilDaa(num(x, "the hold")?),
+    };
+    let text_hash = match v["text_hex"].as_str().filter(|t| !t.trim().is_empty()) {
+        Some(t) => {
+            let bytes = hex::decode(t.trim()).map_err(|_| "text_hex is not valid hex".to_string())?;
+            if bytes.len() > kaspa_shielded_core::vote::MAX_TEXT_LEN {
+                return Err(format!("the proposal text is longer than {} bytes", kaspa_shielded_core::vote::MAX_TEXT_LEN));
+            }
+            kaspa_shielded_core::vote::text_hash(&bytes)
+        }
+        None => [0; 32],
+    };
+    let poll = Poll {
+        network: genesis,
+        snapshot_block: h32(&snap["block"], "the snapshot block")?,
+        snapshot_daa: num(&snap["daa"], "the snapshot's DAA score")?,
+        snapshot_leaves: num(&snap["leaves"], "the snapshot's note count")?,
+        snapshot_root: h32(&snap["root"], "the snapshot root")?,
+        snapshot_nullifiers: num(&snap["nullifiers"], "the snapshot's spent count")?,
+        snapshot_spent_hash: h32(&snap["spent_hash"], "the snapshot's spent-set hash")?,
+        open_daa: num(&v["open_daa"], "the opening")?,
+        close_daa: if v["close_daa"].is_null() { NEVER } else { num(&v["close_daa"], "the close")? },
+        min_weight: amount(&v["min_weight_sompi"], "the smallest ballot")?.max(1),
+        text_hash,
+        title: v["title"].as_str().ok_or("the poll has no title")?.trim().to_string(),
+        choices: v["choices"]
+            .as_array()
+            .ok_or("the poll has no choices")?
+            .iter()
+            .map(|c| c.as_str().map(|c| c.trim().to_string()).ok_or_else(|| "a choice is not text".to_string()))
+            .collect::<Result<_, _>>()?,
+        setup: Setup {
+            revote: v["revote"].as_bool().unwrap_or(false),
+            hold,
+            any_anchor: v["any_anchor"].as_bool().unwrap_or(false),
+            reveal_until: if v["reveal_until"].is_null() { None } else { Some(num(&v["reveal_until"], "the end of the reveals")?) },
+            roll: if v["roll"].is_null() { None } else { Some(h32(&v["roll"], "the roll")?) },
+            quorum: amount(&v["quorum_sompi"], "the quorum")?,
+        },
+    };
+    poll.validate().map_err(|e| e.to_string())?;
+    Ok(hex::encode(poll.to_bytes()))
+}
+
+/// Decode a poll definition (`kaspa_shielded_core::vote::Poll`, hex) **on the device**, for the
+/// screen the user approves a vote on. The id is computed here from the bytes, so what the user
+/// sees and what [`sign_ballot`] signs for are the same poll. Returns JSON:
+/// `{id, title, choices, text_hash, snapshot_block, snapshot_daa, open_daa, close_daa,
+/// min_weight_sompi, mainnet}`.
+#[wasm_bindgen]
+pub fn poll_info(poll_hex: &str) -> Result<String, String> {
+    use kaspa_shielded_core::vote::Poll;
+    let bytes = hex::decode(poll_hex.trim()).map_err(|_| "poll_hex is not valid hex".to_string())?;
+    let poll = Poll::from_bytes(&bytes).map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({
+        "id": hex::encode(poll.id()),
+        "title": poll.title,
+        "choices": poll.choices,
+        "text_hash": hex::encode(poll.text_hash),
+        "snapshot_block": hex::encode(poll.snapshot_block),
+        "snapshot_daa": poll.snapshot_daa,
+        "open_daa": poll.open_daa,
+        "close_daa": poll.close_daa,
+        "never_closes": poll.never_closes(),
+        "min_weight_sompi": poll.min_weight.to_string(),
+        "mainnet": poll.network == MAINNET_GENESIS,
+        "revote": poll.setup.revote,
+        // "none", "close", "unspent", or the DAA score the hold ends at.
+        "hold": match poll.setup.hold {
+            kaspa_shielded_core::vote::Hold::None => serde_json::json!("none"),
+            kaspa_shielded_core::vote::Hold::UntilClose => serde_json::json!("close"),
+            kaspa_shielded_core::vote::Hold::UntilDaa(d) => serde_json::json!(d),
+            kaspa_shielded_core::vote::Hold::WhileUnspent => serde_json::json!("unspent"),
+        },
+        "any_anchor": poll.setup.any_anchor,
+        "sealed": poll.is_sealed(),
+        "reveal_until": poll.setup.reveal_until,
+        "roll": poll.setup.roll.map(hex::encode),
+        // The weight that must be counted for the result to stand; absent when the poll sets none.
+        "quorum_sompi": (poll.setup.quorum > 0).then(|| poll.setup.quorum.to_string()),
+    })
+    .to_string())
+}
+
+/// Decode a voter roll ([`kaspa_shielded_core::vote_roll::Roll`]) for display.
+#[wasm_bindgen]
+pub fn roll_info(roll_hex: &str) -> Result<String, String> {
+    let bytes = hex::decode(roll_hex.trim()).map_err(|_| "roll_hex is not valid hex".to_string())?;
+    let roll = kaspa_shielded_core::vote_roll::Roll::from_bytes(&bytes).map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({
+        "id": hex::encode(roll.id()),
+        "title": roll.title,
+        "snapshot_daa": roll.snapshot_daa,
+        "register_open": roll.register_open,
+        "register_close": roll.register_close,
+        "lock_until": roll.lock_until,
+        "has_lock": roll.has_lock(),
+        "freeze_daa": roll.freeze_daa(),
+        "standing": roll.standing,
+        "delegation": roll.delegation,
+        "mainnet": roll.network == MAINNET_GENESIS,
+    })
+    .to_string())
+}
+
+/// This wallet's vote address on a roll (raw hex): what another holder pays a delegation to. The
+/// vote key behind it is derived from the seed on this device and never leaves it.
+#[wasm_bindgen]
+pub fn vote_address(seed_hex: &str, roll_hex: &str) -> Result<String, String> {
+    let seed = parse_seed(seed_hex)?;
+    let bytes = hex::decode(roll_hex.trim()).map_err(|_| "roll_hex is not valid hex".to_string())?;
+    let roll = kaspa_shielded_core::vote_roll::Roll::from_bytes(&bytes).map_err(|e| e.to_string())?;
+    let vote = kaspa_shielded_core::vote_roll::vote_seed(&seed, &roll.id());
+    let address = address_bytes_from_seed(vote).ok_or("the vote key is not a valid key")?;
+    Ok(hex::encode(address))
+}
+
+/// The salt that seals this wallet's ballot in a sealed poll, derived from the seed, the poll and
+/// the ballot's coins (`positions_json`): the same inputs give the same salt, so a reveal lost on
+/// this device can be made again from the seed.
+#[wasm_bindgen]
+pub fn ballot_salt(seed_hex: &str, poll_hex: &str, positions_json: &str) -> Result<String, String> {
+    let seed = parse_seed(seed_hex)?;
+    let bytes = hex::decode(poll_hex.trim()).map_err(|_| "poll_hex is not valid hex".to_string())?;
+    let poll = kaspa_shielded_core::vote::Poll::from_bytes(&bytes).map_err(|e| e.to_string())?;
+    let positions: Vec<u64> = serde_json::from_str(positions_json).map_err(|e| format!("bad positions: {e}"))?;
+    let tag: Vec<u8> = positions.iter().flat_map(|p| p.to_le_bytes()).collect();
+    Ok(hex::encode(kaspa_shielded_core::vote::derive_salt(&seed, &poll.id(), &tag)))
+}
+
+/// Device half of a **coin-holder vote**. Given the poll the user approved (`poll_hex`, the
+/// definition the app displayed through [`poll_info`]) and the chosen option's index, signs the
+/// unsigned ballot `bundle_hex` a prover built (walletd `/api/vote/prepare`).
+///
+/// The hash signed is recomputed here from the poll definition and the choice, under the poll's
+/// own domain. No chain verifies a transaction under that domain, so these signatures cannot
+/// move funds whatever the prover put in the bundle; the checks here protect the vote itself:
+/// this network, this poll, this choice, anchored at this poll's snapshot.
+///
+/// `alphas_json` is the `spend_auth` array from the prover (`[{index, alpha}]`). Returns JSON
+/// `{weight_sompi, sigs: [{index, sig}]}`: the weight the ballot declares, to show the user.
+///
+/// A ballot is public once posted: it shows its weight, its choice and the nullifiers of the
+/// notes it votes with, so a later spend of those notes can be linked to it.
+#[wasm_bindgen]
+pub fn sign_ballot(
+    seed_hex: &str,
+    network: &str,
+    poll_hex: &str,
+    choice: u8,
+    bundle_hex: &str,
+    alphas_json: &str,
+) -> Result<String, String> {
+    sign_ballot_inner(seed_hex, network, poll_hex, choice, None, bundle_hex, alphas_json)
+}
+
+/// [`sign_ballot`] for a sealed poll: the signatures cover the choice and `salt_hex` (from
+/// [`ballot_salt`]); neither is in the posted ballot. Keep the salt: the ballot counts only once a
+/// reveal with it is published after the close. A poll voted from a roll's pool is signed with
+/// the wallet's vote key for that roll, which this function derives itself (open or sealed).
+#[wasm_bindgen]
+pub fn sign_sealed_ballot(
+    seed_hex: &str,
+    network: &str,
+    poll_hex: &str,
+    choice: u8,
+    salt_hex: &str,
+    bundle_hex: &str,
+    alphas_json: &str,
+) -> Result<String, String> {
+    let salt = parse32(salt_hex, "salt")?;
+    sign_ballot_inner(seed_hex, network, poll_hex, choice, Some(salt), bundle_hex, alphas_json)
+}
+
+/// Device half of a voter-roll registration prepared by a wallet service: check the unsigned
+/// registration `bundle_hex` against the roll `roll_hex` and the service's `disclosure_json`,
+/// and sign it. The registration spends this wallet's coins under the roll's own domain (no
+/// chain takes it as a payment, so it moves nothing); the device refuses unless the whole value
+/// goes into pool notes of exactly the sizes in `parts_json` (decimal strings, sompi: what this
+/// device asked for) at the vote key it derives itself for this roll, and that key can read
+/// each. Returns `{"weight_sompi": "...", "sigs": [{index, sig}]}`.
+#[wasm_bindgen]
+pub fn sign_registration(
+    seed_hex: &str,
+    network: &str,
+    roll_hex: &str,
+    parts_json: &str,
+    bundle_hex: &str,
+    disclosure_json: &str,
+    alphas_json: &str,
+) -> Result<String, String> {
+    use kaspa_shielded_core::bundle::ShieldedBundle;
+    use kaspa_shielded_core::payment_check::ActionDisclosure;
+    use kaspa_shielded_core::vote_roll::Roll;
+    let parts: Vec<u64> = serde_json::from_str::<Vec<String>>(parts_json)
+        .map_err(|e| format!("bad parts json: {e}"))?
+        .iter()
+        .map(|p| p.trim().parse::<u64>().map_err(|_| "a part is not an amount in sompi".to_string()))
+        .collect::<Result<_, _>>()?;
+    use zkas_signer::{PreparedRegistration, SoftwareSigner, SpendAuthRequest};
+
+    let seed = parse_seed(seed_hex)?;
+    let genesis = match network {
+        "mainnet" => MAINNET_GENESIS,
+        other => {
+            return Err(format!(
+                "unknown network {other}; only mainnet is pinned for on-device verification"
+            ))
+        }
+    };
+    let roll_bytes =
+        hex::decode(roll_hex.trim()).map_err(|_| "roll_hex is not valid hex".to_string())?;
+    // The intent is the roll the app showed the user: its id is derived from these bytes here.
+    let roll = Roll::from_bytes(&roll_bytes).map_err(|e| e.to_string())?;
+    let bundle_bytes =
+        hex::decode(bundle_hex.trim()).map_err(|_| "bundle_hex is not valid hex".to_string())?;
+    let bundle = ShieldedBundle::from_bytes(&bundle_bytes)
+        .map_err(|e| format!("bundle_hex does not decode: {e:?}"))?;
+
+    #[derive(serde::Deserialize)]
+    struct Disc {
+        spend_value: u64,
+        out_value: u64,
+        out_recipient: String,
+        out_rseed: String,
+        rcv: String,
+    }
+    let discs: Vec<Disc> =
+        serde_json::from_str(disclosure_json).map_err(|e| format!("bad disclosure json: {e}"))?;
+    let disclosure: Vec<ActionDisclosure> = discs
+        .into_iter()
+        .map(|d| {
+            Ok(ActionDisclosure {
+                spend_value: d.spend_value,
+                out_value: d.out_value,
+                out_recipient: parse43(&d.out_recipient, "out_recipient")?,
+                out_rseed: parse32(&d.out_rseed, "out_rseed")?,
+                rcv: parse32(&d.rcv, "rcv")?,
+            })
+        })
+        .collect::<Result<_, String>>()?;
+
+    #[derive(serde::Deserialize)]
+    struct AlphaReq {
+        index: usize,
+        alpha: String,
+    }
+    let reqs: Vec<AlphaReq> =
+        serde_json::from_str(alphas_json).map_err(|e| format!("bad spend_auth json: {e}"))?;
+    let spend_auth = reqs
+        .into_iter()
+        .map(|request| {
+            Ok(SpendAuthRequest {
+                action_index: request.index,
+                alpha: parse32(&request.alpha, "alpha")?,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+
+    let signer = SoftwareSigner::new(seed).map_err(|e| e.to_string())?;
+    let prepared = PreparedRegistration { roll: roll_bytes, bundle, disclosure, spend_auth, parts };
+    let authorization = signer
+        .sign_registration(&genesis, &roll.id(), &prepared)
+        .map_err(|e| e.to_string())?;
+    let sigs: Vec<serde_json::Value> = authorization
+        .signatures
+        .into_iter()
+        .map(|s| serde_json::json!({ "index": s.action_index, "sig": hex::encode(s.signature) }))
+        .collect();
+    Ok(serde_json::json!({ "weight_sompi": authorization.weight.to_string(), "sigs": sigs }).to_string())
+}
+
+/// The pool notes a registration of `value_sompi` (decimal string) is split into when the wallet
+/// hides its amount: standard sizes (1, 2 or 5 times a power of ten) first, the remainder last.
+/// JSON array of decimal strings, at most `max_notes` (1 to 4).
+#[wasm_bindgen]
+pub fn registration_parts(value_sompi: &str, max_notes: usize) -> Result<String, String> {
+    let value: u64 = value_sompi.trim().parse().map_err(|_| "not an amount in sompi".to_string())?;
+    let parts: Vec<String> = kaspa_shielded_core::vote_roll::standard_parts(value, max_notes).iter().map(|p| p.to_string()).collect();
+    Ok(serde_json::json!(parts).to_string())
+}
+
+fn sign_ballot_inner(
+    seed_hex: &str,
+    network: &str,
+    poll_hex: &str,
+    choice: u8,
+    salt: Option<[u8; 32]>,
+    bundle_hex: &str,
+    alphas_json: &str,
+) -> Result<String, String> {
+    use kaspa_shielded_core::bundle::ShieldedBundle;
+    use kaspa_shielded_core::vote::Poll;
+    use zkas_signer::{BallotIntent, PreparedBallot, SoftwareSigner, SpendAuthRequest};
+
+    let seed = parse_seed(seed_hex)?;
+    let genesis = match network {
+        "mainnet" => MAINNET_GENESIS,
+        other => {
+            return Err(format!(
+                "unknown network {other}; only mainnet is pinned for on-device verification"
+            ))
+        }
+    };
+    let poll_bytes =
+        hex::decode(poll_hex.trim()).map_err(|_| "poll_hex is not valid hex".to_string())?;
+    // The intent is the poll the app showed the user: its id is derived from these bytes here.
+    let poll = Poll::from_bytes(&poll_bytes).map_err(|e| e.to_string())?;
+    let bundle_bytes =
+        hex::decode(bundle_hex.trim()).map_err(|_| "bundle_hex is not valid hex".to_string())?;
+    let bundle = ShieldedBundle::from_bytes(&bundle_bytes)
+        .map_err(|e| format!("bundle_hex does not decode: {e:?}"))?;
+
+    #[derive(serde::Deserialize)]
+    struct AlphaReq {
+        index: usize,
+        alpha: String,
+    }
+    let reqs: Vec<AlphaReq> =
+        serde_json::from_str(alphas_json).map_err(|e| format!("bad spend_auth json: {e}"))?;
+    let spend_auth = reqs
+        .into_iter()
+        .map(|request| {
+            Ok(SpendAuthRequest {
+                action_index: request.index,
+                alpha: parse32(&request.alpha, "alpha")?,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+
+    let signer = SoftwareSigner::new(seed).map_err(|e| e.to_string())?;
+    let intent = BallotIntent { poll_id: poll.id(), choice, salt };
+    let prepared = PreparedBallot {
+        version: PreparedBallot::VERSION,
+        poll: poll_bytes,
+        choice,
+        bundle,
+        spend_auth,
+    };
+    let authorization = signer
+        .sign_ballot(&genesis, &intent, &prepared)
+        .map_err(|e| e.to_string())?;
+    let sigs: Vec<serde_json::Value> = authorization
+        .signatures
+        .into_iter()
+        .map(|s| serde_json::json!({ "index": s.action_index, "sig": hex::encode(s.signature) }))
+        .collect();
+    Ok(serde_json::json!({ "weight_sompi": authorization.weight.to_string(), "sigs": sigs }).to_string())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn poll_text_hash_is_the_polls() {
+        assert_eq!(poll_text_hash(&hex::encode(b"proposal")).unwrap(), hex::encode(kaspa_shielded_core::vote::text_hash(b"proposal")));
+        assert!(poll_text_hash("zz").is_err());
+    }
+
     use super::*;
+
+    fn test_poll() -> kaspa_shielded_core::vote::Poll {
+        kaspa_shielded_core::vote::Poll {
+            network: MAINNET_GENESIS,
+            snapshot_block: [3; 32],
+            snapshot_daa: 10,
+            snapshot_leaves: 100,
+            snapshot_root: [4; 32],
+            snapshot_nullifiers: 5,
+            snapshot_spent_hash: [6; 32],
+            open_daa: 20,
+            close_daa: 30,
+            min_weight: 1,
+            text_hash: [0; 32],
+            title: "Fund the audit".into(),
+            choices: vec!["yes".into(), "no".into()],
+            setup: Default::default(),
+        }
+    }
+
+    fn ballot_bundle(poll: &kaspa_shielded_core::vote::Poll) -> String {
+        let mut b = kaspa_shielded_core::bundle::ShieldedBundle {
+            actions: vec![],
+            flags: 0,
+            value_balance: 700,
+            anchor: poll.snapshot_root,
+            proof: vec![],
+            binding_sig: [0; 64],
+            burn: None,
+            anchor_block: None,
+        };
+        b.set_anchor_block(poll.snapshot_block);
+        hex::encode(b.to_bytes())
+    }
+
+    #[test]
+    fn make_poll_builds_the_poll_its_maker_typed_and_refuses_one_that_breaks_the_rules() {
+        let spec = |extra: serde_json::Value| {
+            let mut v = serde_json::json!({
+                "snapshot": { "block": hex::encode([3u8; 32]), "daa": 1000, "leaves": 100, "root": hex::encode([4u8; 32]), "nullifiers": 5, "spent_hash": hex::encode([6u8; 32]) },
+                "title": " Fund the audit ", "choices": ["yes", "no"], "open_daa": 1100, "close_daa": 5000, "min_weight_sompi": "1",
+            });
+            for (k, x) in extra.as_object().unwrap() {
+                v[k] = x.clone();
+            }
+            v.to_string()
+        };
+        let plain = make_poll("mainnet", &spec(serde_json::json!({}))).unwrap();
+        let info: serde_json::Value = serde_json::from_str(&poll_info(&plain).unwrap()).unwrap();
+        assert_eq!((info["title"].as_str(), info["close_daa"].as_u64(), info["mainnet"].as_bool()), (Some("Fund the audit"), Some(5000), Some(true)));
+        assert_eq!(info["text_hash"], hex::encode([0u8; 32]));
+        assert!(info["quorum_sompi"].is_null());
+        // Every option reaches the definition, and so the id.
+        let full = make_poll(
+            "mainnet",
+            &spec(serde_json::json!({ "revote": true, "hold": "close", "reveal_until": 6000, "quorum_sompi": "700", "text_hex": hex::encode(b"proposal") })),
+        )
+        .unwrap();
+        let info: serde_json::Value = serde_json::from_str(&poll_info(&full).unwrap()).unwrap();
+        assert_eq!((info["revote"].as_bool(), info["hold"].as_str(), info["reveal_until"].as_u64(), info["quorum_sompi"].as_str()), (Some(true), Some("close"), Some(6000), Some("700")));
+        assert_eq!(info["text_hash"], poll_text_hash(&hex::encode(b"proposal")).unwrap());
+        assert_ne!(info["id"], serde_json::from_str::<serde_json::Value>(&poll_info(&plain).unwrap()).unwrap()["id"]);
+        let never = make_poll("mainnet", &spec(serde_json::json!({ "close_daa": null, "hold": "unspent", "any_anchor": true, "revote": true }))).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&poll_info(&never).unwrap()).unwrap()["never_closes"], true);
+        // Refused: rules of the poll itself, and anything unreadable.
+        for bad in [
+            serde_json::json!({ "open_daa": 900 }),
+            serde_json::json!({ "choices": ["only"] }),
+            serde_json::json!({ "reveal_until": 4000 }),
+            serde_json::json!({ "close_daa": null, "hold": "close" }),
+            serde_json::json!({ "any_anchor": true }),
+            serde_json::json!({ "quorum_sompi": "many" }),
+            serde_json::json!({ "title": "" }),
+        ] {
+            assert!(make_poll("mainnet", &spec(bad.clone())).is_err(), "{bad}");
+        }
+        assert!(make_poll("testnet", &spec(serde_json::json!({}))).is_err());
+        // A poll voted from a roll's pool names the roll; it cannot also hold coins.
+        let rid = hex::encode([9u8; 32]);
+        let private = make_poll("mainnet", &spec(serde_json::json!({ "roll": rid, "reveal_until": 6000 }))).unwrap();
+        let info: serde_json::Value = serde_json::from_str(&poll_info(&private).unwrap()).unwrap();
+        assert_eq!((info["roll"].as_str(), info["sealed"].as_bool()), (Some(rid.as_str()), Some(true)));
+        assert!(make_poll("mainnet", &spec(serde_json::json!({ "roll": rid, "hold": "close" }))).is_err());
+        assert!(make_poll("mainnet", &spec(serde_json::json!({ "roll": "abcd" }))).is_err());
+    }
+
+    #[test]
+    fn poll_info_shows_the_poll_the_ballot_is_signed_for() {
+        let poll = test_poll();
+        let info: serde_json::Value =
+            serde_json::from_str(&poll_info(&hex::encode(poll.to_bytes())).unwrap()).unwrap();
+        assert_eq!(info["id"], hex::encode(poll.id()));
+        assert_eq!(info["title"], "Fund the audit");
+        assert_eq!(info["choices"][1], "no");
+        assert_eq!(info["mainnet"], true);
+        assert!(poll_info("00").is_err());
+    }
+
+    #[test]
+    fn sealed_ballots_and_roll_polls_are_signed_on_the_device() {
+        use kaspa_shielded_core::vote::{Hold, ballot_sighash_with};
+        let w = new_wallet("mainnet").unwrap();
+        let mut sealed = test_poll();
+        sealed.setup.reveal_until = Some(40);
+        sealed.setup.hold = Hold::UntilClose;
+        let sealed_hex = hex::encode(sealed.to_bytes());
+        let info: serde_json::Value = serde_json::from_str(&poll_info(&sealed_hex).unwrap()).unwrap();
+        assert_eq!((info["sealed"].as_bool(), info["reveal_until"].as_u64(), info["hold"].as_str()), (Some(true), Some(40), Some("close")));
+        let salt = ballot_salt(&w.seed_hex, &sealed_hex, "[3,7]").unwrap();
+        assert_eq!(salt, ballot_salt(&w.seed_hex, &sealed_hex, "[3,7]").unwrap(), "the same coins give the same salt");
+        assert_ne!(salt, ballot_salt(&w.seed_hex, &sealed_hex, "[3]").unwrap());
+        // A sealed poll is not signed without the salt.
+        assert!(sign_ballot(&w.seed_hex, "mainnet", &sealed_hex, 1, &ballot_bundle(&sealed), "[]").is_err());
+        let out: serde_json::Value =
+            serde_json::from_str(&sign_sealed_ballot(&w.seed_hex, "mainnet", &sealed_hex, 1, &salt, &ballot_bundle(&sealed), "[]").unwrap()).unwrap();
+        assert_eq!(out["weight_sompi"], "700");
+        // The hash signed covers the salt: another salt is another hash.
+        let b = kaspa_shielded_core::bundle::ShieldedBundle::from_bytes(&hex::decode(ballot_bundle(&sealed)).unwrap()).unwrap();
+        let s1 = parse32(&salt, "salt").unwrap();
+        assert_ne!(ballot_sighash_with(&sealed, 1, Some(&s1), &b), ballot_sighash_with(&sealed, 1, Some(&[0; 32]), &b));
+        // A roll: its vote address is the wallet's own per roll, not the wallet's address.
+        let roll = kaspa_shielded_core::vote_roll::Roll {
+            network: MAINNET_GENESIS,
+            snapshot_block: [3; 32],
+            snapshot_daa: 10,
+            snapshot_leaves: 100,
+            snapshot_root: [4; 32],
+            snapshot_nullifiers: 5,
+            snapshot_spent_hash: [6; 32],
+            register_open: 11,
+            register_close: 20,
+            lock_until: 25,
+            standing: true,
+            delegation: false,
+            title: "Roll".into(),
+        };
+        let roll_hex = hex::encode(roll.to_bytes());
+        let va = vote_address(&w.seed_hex, &roll_hex).unwrap();
+        assert_eq!(va, vote_address(&w.seed_hex, &roll_hex).unwrap());
+        assert_ne!(va, hex::encode(address_bytes_from_seed(parse_seed(&w.seed_hex).unwrap()).unwrap()), "not the wallet address");
+        let ri: serde_json::Value = serde_json::from_str(&roll_info(&roll_hex).unwrap()).unwrap();
+        assert_eq!((ri["has_lock"].as_bool(), ri["freeze_daa"].as_u64(), ri["standing"].as_bool()), (Some(true), Some(25), Some(true)));
+    }
+
+    #[test]
+    fn sign_ballot_signs_only_a_ballot_of_the_approved_poll() {
+        let w = new_wallet("mainnet").unwrap();
+        let poll = test_poll();
+        let poll_hex = hex::encode(poll.to_bytes());
+        let out: serde_json::Value = serde_json::from_str(
+            &sign_ballot(&w.seed_hex, "mainnet", &poll_hex, 1, &ballot_bundle(&poll), "[]").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(out["weight_sompi"], "700");
+        // Another network name, a choice the poll lacks, a poll of another chain.
+        assert!(sign_ballot(&w.seed_hex, "devnet", &poll_hex, 1, &ballot_bundle(&poll), "[]").is_err());
+        assert!(sign_ballot(&w.seed_hex, "mainnet", &poll_hex, 2, &ballot_bundle(&poll), "[]").is_err());
+        let mut foreign = poll.clone();
+        foreign.network = [9; 32];
+        let foreign_hex = hex::encode(foreign.to_bytes());
+        assert!(sign_ballot(&w.seed_hex, "mainnet", &foreign_hex, 1, &ballot_bundle(&foreign), "[]").is_err());
+        // A bundle anchored anywhere but the poll's snapshot (a real payment is).
+        let mut elsewhere = poll.clone();
+        elsewhere.snapshot_root = [8; 32];
+        assert!(sign_ballot(&w.seed_hex, "mainnet", &poll_hex, 1, &ballot_bundle(&elsewhere), "[]").is_err());
+    }
 
     #[test]
     fn new_wallet_roundtrips_address() {
