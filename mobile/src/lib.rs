@@ -351,6 +351,14 @@ mod tests {
         }
 
         #[test]
+        fn a_recipient_for_another_network_is_refused() {
+            // Same key, testnet prefix: the payload is identical, only the network differs.
+            let testnet = firecash_signer::address_from_seed(&"ab".repeat(32), "testnet").unwrap();
+            assert!(testnet.starts_with("zkastest:"), "{testnet}");
+            refusal(attempt(NET, &testnet, "00", "[]", "[]"), "recipient address is for testnet but this wallet is on mainnet");
+        }
+
+        #[test]
         fn a_malformed_bundle_is_refused() {
             refusal(attempt(NET, ADDR, "zz", "[]", "[]"), "bundle_hex");     // not hex
             refusal(attempt(NET, ADDR, "00ff", "[]", "[]"), "bundle_hex");   // hex, not a bundle
