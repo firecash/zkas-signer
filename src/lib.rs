@@ -57,6 +57,38 @@ fn prefix_from(network: &str) -> Result<Prefix, String> {
     }
 }
 
+/// The network an address prefix names, in the words the `network` arguments use.
+fn prefix_network_name(p: Prefix) -> &'static str {
+    match p {
+        Prefix::Mainnet => "mainnet",
+        Prefix::Testnet => "testnet",
+        Prefix::Devnet => "devnet",
+        Prefix::Simnet => "simnet",
+        Prefix::KaspaMainnet => "Kaspa mainnet",
+    }
+}
+
+/// Decode the payment recipient the USER typed into its raw Orchard bytes, refusing an
+/// address for any network but `network`.
+///
+/// The shielded payload is the same 43 bytes on every network; only the prefix says
+/// which chain it was issued for. Without this check a `zkastest:` address pasted into a
+/// mainnet wallet decodes fine and the device signs a real mainnet payment to it.
+fn recipient_on_network(network: &str, to_address: &str) -> Result<[u8; 43], String> {
+    let expected = prefix_from(network)?;
+    let to_addr = Address::try_from(to_address.trim())
+        .map_err(|e| format!("invalid recipient address: {e}"))?;
+    if to_addr.prefix != expected {
+        return Err(format!(
+            "recipient address is for {} but this wallet is on {}",
+            prefix_network_name(to_addr.prefix),
+            prefix_network_name(expected)
+        ));
+    }
+    orchard_recipient_bytes(&to_addr)
+        .ok_or_else(|| "recipient is not a shielded Orchard address".to_string())
+}
+
 /// SLIP-44 coin type used in the ZIP-32 path `m/32'/coin'/account'`.
 ///
 /// ZKas is a Kaspa fork and inherits Kaspa's registered coin type. Nothing else
@@ -358,13 +390,6 @@ pub fn verify_and_sign_payment(
     use zkas_signer::{ClaimedIntent, PaymentIntent, PreparedPayment, SoftwareSigner, SpendAuthRequest};
 
     let seed = parse_seed(seed_hex)?;
-    // Decode the recipient from the address the USER typed — never from the server —
-    // so the device binds the payment to the intended destination.
-    let to_addr = Address::try_from(to_address.trim())
-        .map_err(|e| format!("invalid recipient address: {e}"))?;
-    let to = orchard_recipient_bytes(&to_addr)
-        .ok_or_else(|| "recipient is not a shielded Orchard address".to_string())?;
-
     let genesis = match network {
         "mainnet" => MAINNET_GENESIS,
         other => {
@@ -373,6 +398,10 @@ pub fn verify_and_sign_payment(
             ))
         }
     };
+    // Decode the recipient from the address the USER typed — never from the server —
+    // so the device binds the payment to the intended destination, and refuse an
+    // address issued for another network.
+    let to = recipient_on_network(network, to_address)?;
 
     let bundle_bytes =
         hex::decode(bundle_hex.trim()).map_err(|_| "bundle_hex is not valid hex".to_string())?;
@@ -1166,5 +1195,52 @@ mod tests {
     #[test]
     fn unknown_network_is_error() {
         assert!(new_wallet("bitcoin").is_err());
+    }
+
+    fn addr_on(prefix: Prefix) -> String {
+        address_string(prefix, &[7u8; 43])
+    }
+
+    #[test]
+    fn a_recipient_on_the_wallets_network_is_accepted() {
+        for (net, p) in [
+            ("mainnet", Prefix::Mainnet),
+            ("testnet", Prefix::Testnet),
+            ("devnet", Prefix::Devnet),
+            ("simnet", Prefix::Simnet),
+        ] {
+            assert_eq!(recipient_on_network(net, &addr_on(p)).unwrap(), [7u8; 43]);
+        }
+    }
+
+    #[test]
+    fn a_recipient_on_another_network_is_refused() {
+        assert_eq!(
+            recipient_on_network("mainnet", &addr_on(Prefix::Testnet)).unwrap_err(),
+            "recipient address is for testnet but this wallet is on mainnet"
+        );
+        assert_eq!(
+            recipient_on_network("testnet", &addr_on(Prefix::Mainnet)).unwrap_err(),
+            "recipient address is for mainnet but this wallet is on testnet"
+        );
+        for p in [Prefix::Devnet, Prefix::Simnet, Prefix::KaspaMainnet] {
+            let e = recipient_on_network("mainnet", &addr_on(p)).unwrap_err();
+            assert!(e.starts_with("recipient address is for ") && e.ends_with("this wallet is on mainnet"), "{e}");
+        }
+    }
+
+    /// The payment signer refuses a testnet recipient on mainnet before it looks at the
+    /// bundle: no bundle, however well-formed, gets signed for it.
+    #[test]
+    fn verify_and_sign_payment_refuses_a_testnet_recipient_on_mainnet() {
+        let seed = "ab".repeat(32);
+        let e = verify_and_sign_payment(&seed, "mainnet", &addr_on(Prefix::Testnet), 1_000, 10_000, "00", "[]", "[]")
+            .unwrap_err();
+        assert_eq!(e, "recipient address is for testnet but this wallet is on mainnet");
+        // The same payload under the mainnet prefix gets past the recipient check (and
+        // then fails on the bundle, which is not a bundle).
+        let e = verify_and_sign_payment(&seed, "mainnet", &addr_on(Prefix::Mainnet), 1_000, 10_000, "00", "[]", "[]")
+            .unwrap_err();
+        assert!(e.contains("bundle_hex"), "{e}");
     }
 }
