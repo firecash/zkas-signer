@@ -212,7 +212,11 @@ pub fn start(node_addr: String, wallet_dir: String, secret: Option<String>, sock
     // Use every core: the wallet is the only thing running, so there is no reason to
     // hold cores back the way a shared server would. Trial-decryption, page ingest and
     // proving all scale with this.
-    let cores = std::thread::available_parallelism().map(|c| c.get()).unwrap_or(2);
+    // Every core the device has, not this thread's current cpuset: an engine first started by
+    // the background sync worker sat in the background cpuset (often the little cores only) and
+    // kept pools that small after the app came to the front.
+    let cores = zkas_walletd::device_cpus();
+    zkas_walletd::set_scan_threads(cores);
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(cores.max(2))
         .enable_all()
