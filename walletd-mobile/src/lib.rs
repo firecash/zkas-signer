@@ -28,10 +28,24 @@ static LOG_RING: Lazy<Mutex<std::collections::VecDeque<String>>> =
     Lazy::new(|| Mutex::new(std::collections::VecDeque::with_capacity(256)));
 static LOGGER_SET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The most a crate outside the engine logs, whatever `set_debug_logs` says. With debug on, the
+/// HTTP/2, TLS and gRPC transport crates logged every frame: thousands of lines a minute that
+/// pushed the engine's own lines out of the 3,000-line ring (a phone's log had nothing else in it).
+/// The engine's own crates (`zkas_*`, `kaspa_*`) keep the level asked for.
+fn level_cap(target: &str) -> log::LevelFilter {
+    const NOISY: [&str; 9] = ["h2", "hyper", "hyper_util", "rustls", "tower", "tonic", "reqwest", "want", "mio"];
+    let krate = target.split("::").next().unwrap_or(target);
+    if NOISY.contains(&krate) {
+        log::LevelFilter::Info
+    } else {
+        log::LevelFilter::Trace
+    }
+}
+
 struct RingLogger;
 impl log::Log for RingLogger {
     fn enabled(&self, m: &log::Metadata) -> bool {
-        m.level() <= log::max_level()
+        m.level() <= log::max_level() && m.level() <= level_cap(m.target())
     }
     fn log(&self, record: &log::Record) {
         if !self.enabled(record.metadata()) {
@@ -379,4 +393,29 @@ pub fn release_memory() -> u64 {
 #[uniffi::export]
 pub fn port() -> u16 {
     engine_lock().as_ref().map(|r| r.port).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transport_crates_stay_at_info_while_the_engine_logs_debug() {
+        use log::Log;
+        log::set_max_level(log::LevelFilter::Debug);
+        let at = |level, target| RingLogger.enabled(&log::Metadata::builder().level(level).target(target).build());
+        for noisy in ["h2::codec::framed_read", "hyper::proto::h1", "hyper_util::client", "rustls::client::hs", "tower::buffer", "tonic::transport", "reqwest::connect"] {
+            assert!(!at(log::Level::Debug, noisy), "{noisy} debug");
+            assert!(!at(log::Level::Trace, noisy), "{noisy} trace");
+            assert!(at(log::Level::Info, noisy), "{noisy} info");
+            assert!(at(log::Level::Warn, noisy), "{noisy} warn");
+        }
+        for ours in ["zkas_walletd", "zkas_walletd::chain_files", "zkas_walletd_mobile", "kaspa_grpc_client"] {
+            assert!(at(log::Level::Debug, ours), "{ours} debug");
+        }
+        // A crate merely named like a noisy one is not cut ("h2" exactly, not "h2o").
+        assert!(at(log::Level::Debug, "h2o::x"));
+        log::set_max_level(log::LevelFilter::Info);
+        assert!(!at(log::Level::Debug, "zkas_walletd"), "debug off: info for everyone");
+    }
 }
