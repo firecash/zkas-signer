@@ -272,46 +272,21 @@ pub fn start(node_addr: String, wallet_dir: String, secret: Option<String>, sock
         // machine, so give trial-decryption every core. The other fields stay at the
         // sensible single-wallet defaults.
         resources: {
-            let mut r = zkas_walletd::ResourceLimits::default();
-            r.page_decode_threads = cores.max(1);
-            r.sync_wallets = 1;
-            r.load_wallets = 1;
-            // Residency is a CACHE of the on-disk checkpoint, so capping it costs a
-            // reload when the user switches wallets and nothing else. Budget ~192 MB per
-            // resident wallet, matching walletd's own divisor, against the app's ceiling
-            // rather than the device's free memory — and keep at least one, since the
-            // wallet being used has to be resident. Only one wallet syncs at a time here
-            // (`sync_wallets = 1`), so holding three more buys reopen speed on the one
-            // platform that cannot afford it.
+            // The device profile lives in walletd (`ResourceLimits::device_engine`), shared with its
+            // phone bench so what is measured is what ships: every core for trial decryption, one
+            // wallet syncing and loading at a time, residency capped at ~192 MB per wallet against
+            // half the app's memory class (2 when unknown — walletd's own floor of 4 is more than a
+            // starved device holds), an 8-page read-ahead with a page cache sized to it, no
+            // whole-chain scan, and NO idle eviction: on a phone it evicted the only wallet after
+            // 30 minutes in the background, so every later reopen reloaded it from disk.
             let budget = MEM_BUDGET_MB.load(std::sync::atomic::Ordering::Relaxed);
+            let mut r = zkas_walletd::ResourceLimits::device_engine(cores, budget);
             if budget > 0 {
-                // Leave half the ceiling for everything else in the process: the WebView,
-                // the decoded-leaf caches and the checkpoint being serialised, which is
-                // the whole leaf stream until a wallet first catches up.
-                r.max_resident_wallets = ((budget / 2) / 192).max(1) as usize;
                 log::info!(
                     "resident wallet cap {} (from a {} MB app budget, not device free memory)",
                     r.max_resident_wallets, budget
                 );
-            } else {
-                // No budget reported: 2 is the safe default for a phone. walletd's formula
-                // floors at 4, which is more than a memory-starved device can hold.
-                r.max_resident_wallets = 2;
             }
-            r.warm_wallets = 1;
-            // Concurrent page read-ahead: hide node round-trip latency on a fetch-bound
-            // phone by keeping several full pages in flight at once (default is 1).
-            r.prefetch_depth = 8;
-            // Keep prefetched pages warm long enough for a slow device to reach them.
-            r.page_cache_ttl_secs = 60;
-            // The cache exists to share decoded pages BETWEEN wallets; this daemon has
-            // one, which reads each page exactly once. It only needs the pages in flight
-            // (the read-ahead plus the one being ingested and its one-page prefetch): the
-            // old 256 held ~118 MB of dead decoded pages through a restore, on top of the
-            // loaded checkpoint, which is the moment Android low-memory-kills the app.
-            r.page_cache_entries = r.prefetch_depth + 2;
-            // A phone must never be handed a whole-chain scan: refuse and explain.
-            r.max_full_scan_blocks = Some(1_500_000);
             // Published chain files: catch-up reads the 12-hour segments over HTTPS instead
             // of paging the node (measured 14 days behind: 237 s -> 39-52 s). Only against
             // ZKas's own public nodes (same operator), and never through Tor: the file fetch
@@ -390,6 +365,18 @@ pub fn release_memory() -> u64 {
     zkas_walletd::release_memory() as u64
 }
 
+/// Tell the engine the app is in front again. Call from Android `onResume` (and iOS
+/// `sceneDidBecomeActive`), every time, before the first status poll. The engine then checks its
+/// node connection at once and replaces it if it died while the app was away (a dial is started at
+/// the same moment, so a dead one costs one connect, not three failed health probes), and status
+/// reports no wallet as synced until the node has answered. Without the call the engine still
+/// notices a freeze by itself (a timer that fired late, or the first status call after 20 s of
+/// none), only later. Cheap, idempotent, safe when the engine is not running.
+#[uniffi::export]
+pub fn resumed() {
+    zkas_walletd::resumed();
+}
+
 #[uniffi::export]
 pub fn port() -> u16 {
     engine_lock().as_ref().map(|r| r.port).unwrap_or(0)
@@ -417,5 +404,13 @@ mod tests {
         assert!(at(log::Level::Debug, "h2o::x"));
         log::set_max_level(log::LevelFilter::Info);
         assert!(!at(log::Level::Debug, "zkas_walletd"), "debug off: info for everyone");
+    }
+
+    /// The app may call `resumed()` on every onResume, engine running or not.
+    #[test]
+    fn resumed_is_safe_without_a_running_engine() {
+        assert_eq!(port(), 0);
+        resumed();
+        resumed();
     }
 }
