@@ -153,6 +153,44 @@ fn address_string(prefix: Prefix, raw: &[u8; 43]) -> String {
     String::from(&Address::new(prefix, Version::ShieldedOrchard, raw))
 }
 
+fn parse_fvk(fvk_hex: &str) -> Result<orchard::keys::FullViewingKey, String> {
+    let bytes = hex::decode(fvk_hex.trim()).map_err(|e| format!("viewing key is not hex: {e}"))?;
+    let raw = <[u8; 96]>::try_from(bytes.as_slice()).map_err(|_| "a viewing key is 96 bytes".to_string())?;
+    orchard::keys::FullViewingKey::from_bytes(&raw).ok_or_else(|| "not a valid viewing key".to_string())
+}
+
+/// The wallet's address at `index` (a whole number below 2^64, as decimal text), from its full
+/// viewing key (`fvk_hex`, what [`fvk_hex`] returns). Every such address pays the same wallet and
+/// is found by its one scan, the light filter and coinbase recognition included (they cover every
+/// index below 2^64). Receive hands out a random index below 2^63 each time it opens. Index 0 is
+/// the wallet's main address. A viewing key is enough, so a view-only wallet derives them too.
+#[wasm_bindgen]
+pub fn address_at(fvk_hex: &str, network: &str, index: &str) -> Result<String, String> {
+    let prefix = prefix_from(network)?;
+    let fvk = parse_fvk(fvk_hex)?;
+    let j: u64 = index.trim().parse().map_err(|_| format!("an address index is a whole number below 2^64, not {index:?}"))?;
+    Ok(address_string(prefix, &fvk.address_at(j, orchard::keys::Scope::External).to_raw_address_bytes()))
+}
+
+/// The index at which this viewing key derives `address`, as decimal text (0 = the main address),
+/// or `None` when the address is not this wallet's: another wallet's, another network's, or not a
+/// shielded address at all. The diversifier decrypts to its index under the key and the address
+/// is derived again to confirm, so no list of issued addresses is needed.
+#[wasm_bindgen]
+pub fn address_index(fvk_hex: &str, network: &str, address: &str) -> Result<Option<String>, String> {
+    let prefix = prefix_from(network)?;
+    let fvk = parse_fvk(fvk_hex)?;
+    let Ok(addr) = Address::try_from(address.trim()) else { return Ok(None) };
+    if addr.prefix != prefix {
+        return Ok(None);
+    }
+    let Some(raw) = orchard_recipient_bytes(&addr) else { return Ok(None) };
+    let Some(orchard_addr) = Option::<orchard::Address>::from(orchard::Address::from_raw_address_bytes(&raw)) else { return Ok(None) };
+    let Some(j) = fvk.to_ivk(orchard::keys::Scope::External).diversifier_index(&orchard_addr) else { return Ok(None) };
+    let v = j.as_bytes().iter().enumerate().fold(0u128, |v, (i, b)| v | (*b as u128) << (8 * i));
+    Ok(Some(v.to_string()))
+}
+
 /// Generate a brand-new wallet: a random 32-byte seed (browser CSPRNG) and its
 /// `zkas:` address. Retries the negligibly-rare case where a random seed is
 /// not a valid Orchard spending key.
@@ -889,6 +927,37 @@ fn sign_ballot_inner(
 
 #[cfg(test)]
 mod tests {
+    /// Receive's addresses: index 0 is the main address; any index derives an address of this
+    /// wallet whose index reads back; another wallet's, another network's and garbage are not.
+    #[test]
+    fn addresses_at_any_index_read_back_their_index() {
+        let w = new_wallet("mainnet").unwrap();
+        let fvk = fvk_hex(&w.seed_hex).unwrap();
+        assert_eq!(address_at(&fvk, "mainnet", "0").unwrap(), w.address, "index 0 is the main address");
+        assert_eq!(address_index(&fvk, "mainnet", &w.address).unwrap().as_deref(), Some("0"));
+        for index in ["1", "257", "6501211423170836209", "9223372036854775807", "18446744073709551615"] {
+            let a = address_at(&fvk, "mainnet", index).unwrap();
+            assert_ne!(a, w.address);
+            assert!(a.starts_with("zkas:"), "{a}");
+            assert_eq!(address_index(&fvk, "mainnet", &a).unwrap().as_deref(), Some(index), "{index}");
+        }
+        let a1 = address_at(&fvk, "mainnet", "1").unwrap();
+        assert_ne!(a1, address_at(&fvk, "mainnet", "2").unwrap(), "each index its own address");
+        let other = new_wallet("mainnet").unwrap();
+        assert_eq!(address_index(&fvk, "mainnet", &other.address).unwrap(), None, "another wallet's address");
+        let other_far = address_at(&fvk_hex(&other.seed_hex).unwrap(), "mainnet", "6501211423170836209").unwrap();
+        assert_eq!(address_index(&fvk, "mainnet", &other_far).unwrap(), None, "another wallet's address at the same index");
+        let testnet = address_at(&fvk, "testnet", "5").unwrap();
+        assert_eq!(address_index(&fvk, "mainnet", &testnet).unwrap(), None, "the same key's address on another network");
+        assert_eq!(address_index(&fvk, "mainnet", "zkas:nonsense").unwrap(), None);
+        assert_eq!(address_index(&fvk, "mainnet", "").unwrap(), None);
+        assert!(address_at(&fvk, "mainnet", "18446744073709551616").is_err(), "2^64 is out of range");
+        assert!(address_at(&fvk, "mainnet", "-1").is_err());
+        assert!(address_at(&fvk, "mainnet", "seven").is_err());
+        assert!(address_at("00", "mainnet", "1").is_err(), "not a viewing key");
+        assert!(address_at(&fvk, "moonnet", "1").is_err());
+    }
+
     #[test]
     fn poll_text_hash_is_the_polls() {
         assert_eq!(poll_text_hash(&hex::encode(b"proposal")).unwrap(), hex::encode(kaspa_shielded_core::vote::text_hash(b"proposal")));
