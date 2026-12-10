@@ -153,6 +153,44 @@ fn address_string(prefix: Prefix, raw: &[u8; 43]) -> String {
     String::from(&Address::new(prefix, Version::ShieldedOrchard, raw))
 }
 
+fn parse_fvk(fvk_hex: &str) -> Result<orchard::keys::FullViewingKey, String> {
+    let bytes = hex::decode(fvk_hex.trim()).map_err(|e| format!("viewing key is not hex: {e}"))?;
+    let raw = <[u8; 96]>::try_from(bytes.as_slice()).map_err(|_| "a viewing key is 96 bytes".to_string())?;
+    orchard::keys::FullViewingKey::from_bytes(&raw).ok_or_else(|| "not a valid viewing key".to_string())
+}
+
+/// The wallet's address at `index` (a whole number below 2^64, as decimal text), from its full
+/// viewing key (`fvk_hex`, what [`fvk_hex`] returns). Every such address pays the same wallet and
+/// is found by its one scan, the light filter and coinbase recognition included (they cover every
+/// index below 2^64). Receive hands out a random index below 2^63 each time it opens. Index 0 is
+/// the wallet's main address. A viewing key is enough, so a view-only wallet derives them too.
+#[wasm_bindgen]
+pub fn address_at(fvk_hex: &str, network: &str, index: &str) -> Result<String, String> {
+    let prefix = prefix_from(network)?;
+    let fvk = parse_fvk(fvk_hex)?;
+    let j: u64 = index.trim().parse().map_err(|_| format!("an address index is a whole number below 2^64, not {index:?}"))?;
+    Ok(address_string(prefix, &fvk.address_at(j, orchard::keys::Scope::External).to_raw_address_bytes()))
+}
+
+/// The index at which this viewing key derives `address`, as decimal text (0 = the main address),
+/// or `None` when the address is not this wallet's: another wallet's, another network's, or not a
+/// shielded address at all. The diversifier decrypts to its index under the key and the address
+/// is derived again to confirm, so no list of issued addresses is needed.
+#[wasm_bindgen]
+pub fn address_index(fvk_hex: &str, network: &str, address: &str) -> Result<Option<String>, String> {
+    let prefix = prefix_from(network)?;
+    let fvk = parse_fvk(fvk_hex)?;
+    let Ok(addr) = Address::try_from(address.trim()) else { return Ok(None) };
+    if addr.prefix != prefix {
+        return Ok(None);
+    }
+    let Some(raw) = orchard_recipient_bytes(&addr) else { return Ok(None) };
+    let Some(orchard_addr) = Option::<orchard::Address>::from(orchard::Address::from_raw_address_bytes(&raw)) else { return Ok(None) };
+    let Some(j) = fvk.to_ivk(orchard::keys::Scope::External).diversifier_index(&orchard_addr) else { return Ok(None) };
+    let v = j.as_bytes().iter().enumerate().fold(0u128, |v, (i, b)| v | (*b as u128) << (8 * i));
+    Ok(Some(v.to_string()))
+}
+
 /// Generate a brand-new wallet: a random 32-byte seed (browser CSPRNG) and its
 /// `zkas:` address. Retries the negligibly-rare case where a random seed is
 /// not a valid Orchard spending key.
@@ -374,6 +412,9 @@ fn parse43(hex_str: &str, name: &str) -> Result<[u8; 43], String> {
 /// for anything but the payment the user asked for: any lie fails a note or value
 /// commitment here, and a bundle that dodges the checks won't match the sighash this
 /// function signs. Returns `[{index, sig}]` JSON on success, or throws with the reason.
+///
+/// It does not check the recipient's ciphertext, which needs the memo: a server could write one
+/// its recipient never decrypts, or another memo. Prefer [`verify_and_sign_payment_with_memo`].
 #[wasm_bindgen]
 pub fn verify_and_sign_payment(
     seed_hex: &str,
@@ -381,6 +422,54 @@ pub fn verify_and_sign_payment(
     to_address: &str,
     amount_sompi: u64,
     max_fee_sompi: u64,
+    bundle_hex: &str,
+    disclosure_json: &str,
+    alphas_json: &str,
+) -> Result<String, String> {
+    verify_and_sign_payment_inner(seed_hex, network, to_address, amount_sompi, max_fee_sompi, None, bundle_hex, disclosure_json, alphas_json)
+}
+
+/// [`verify_and_sign_payment`], and the recipient's note must be exactly the disclosed note
+/// encrypted to them with `memo`: the memo text the payment was prepared with (what was sent to
+/// `/prepare`, byte for byte; "" for none). The device rebuilds that encryption from the
+/// disclosure, which ZIP 212 makes deterministic, so a server cannot sign off a payment its
+/// recipient would never find, or one carrying another memo (which routes deposits at some
+/// exchanges and shops). A memo over 512 bytes is refused, as walletd refuses it.
+#[wasm_bindgen]
+pub fn verify_and_sign_payment_with_memo(
+    seed_hex: &str,
+    network: &str,
+    to_address: &str,
+    amount_sompi: u64,
+    max_fee_sompi: u64,
+    memo: &str,
+    bundle_hex: &str,
+    disclosure_json: &str,
+    alphas_json: &str,
+) -> Result<String, String> {
+    verify_and_sign_payment_inner(seed_hex, network, to_address, amount_sompi, max_fee_sompi, Some(memo), bundle_hex, disclosure_json, alphas_json)
+}
+
+/// The 512-byte memo field a payment carries for `memo`, as walletd writes it: the text's bytes,
+/// zero-padded; "" is all zeros.
+fn memo_field(memo: &str) -> Result<[u8; 512], String> {
+    let b = memo.as_bytes();
+    if b.len() > 512 {
+        return Err(format!("the memo is {} bytes; a payment carries at most 512", b.len()));
+    }
+    let mut field = [0u8; 512];
+    field[..b.len()].copy_from_slice(b);
+    Ok(field)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_and_sign_payment_inner(
+    seed_hex: &str,
+    network: &str,
+    to_address: &str,
+    amount_sompi: u64,
+    max_fee_sompi: u64,
+    memo: Option<&str>,
     bundle_hex: &str,
     disclosure_json: &str,
     alphas_json: &str,
@@ -402,6 +491,7 @@ pub fn verify_and_sign_payment(
     // so the device binds the payment to the intended destination, and refuse an
     // address issued for another network.
     let to = recipient_on_network(network, to_address)?;
+    let memo = memo.map(memo_field).transpose()?;
 
     let bundle_bytes =
         hex::decode(bundle_hex.trim()).map_err(|_| "bundle_hex is not valid hex".to_string())?;
@@ -480,9 +570,11 @@ pub fn verify_and_sign_payment(
         amount: amount_sompi,
         max_fee: max_fee_sompi,
     };
-    let signatures = signer
-        .verify_and_sign(&genesis, &intent, &prepared)
-        .map_err(|e| e.to_string())?;
+    let signatures = match &memo {
+        Some(memo) => signer.verify_and_sign_with_memo(&genesis, &intent, memo, &prepared),
+        None => signer.verify_and_sign(&genesis, &intent, &prepared),
+    }
+    .map_err(|e| e.to_string())?;
     let out: Vec<SigOut> = signatures
         .into_iter()
         .map(|signature| SigOut {
@@ -889,6 +981,37 @@ fn sign_ballot_inner(
 
 #[cfg(test)]
 mod tests {
+    /// Receive's addresses: index 0 is the main address; any index derives an address of this
+    /// wallet whose index reads back; another wallet's, another network's and garbage are not.
+    #[test]
+    fn addresses_at_any_index_read_back_their_index() {
+        let w = new_wallet("mainnet").unwrap();
+        let fvk = fvk_hex(&w.seed_hex).unwrap();
+        assert_eq!(address_at(&fvk, "mainnet", "0").unwrap(), w.address, "index 0 is the main address");
+        assert_eq!(address_index(&fvk, "mainnet", &w.address).unwrap().as_deref(), Some("0"));
+        for index in ["1", "257", "6501211423170836209", "9223372036854775807", "18446744073709551615"] {
+            let a = address_at(&fvk, "mainnet", index).unwrap();
+            assert_ne!(a, w.address);
+            assert!(a.starts_with("zkas:"), "{a}");
+            assert_eq!(address_index(&fvk, "mainnet", &a).unwrap().as_deref(), Some(index), "{index}");
+        }
+        let a1 = address_at(&fvk, "mainnet", "1").unwrap();
+        assert_ne!(a1, address_at(&fvk, "mainnet", "2").unwrap(), "each index its own address");
+        let other = new_wallet("mainnet").unwrap();
+        assert_eq!(address_index(&fvk, "mainnet", &other.address).unwrap(), None, "another wallet's address");
+        let other_far = address_at(&fvk_hex(&other.seed_hex).unwrap(), "mainnet", "6501211423170836209").unwrap();
+        assert_eq!(address_index(&fvk, "mainnet", &other_far).unwrap(), None, "another wallet's address at the same index");
+        let testnet = address_at(&fvk, "testnet", "5").unwrap();
+        assert_eq!(address_index(&fvk, "mainnet", &testnet).unwrap(), None, "the same key's address on another network");
+        assert_eq!(address_index(&fvk, "mainnet", "zkas:nonsense").unwrap(), None);
+        assert_eq!(address_index(&fvk, "mainnet", "").unwrap(), None);
+        assert!(address_at(&fvk, "mainnet", "18446744073709551616").is_err(), "2^64 is out of range");
+        assert!(address_at(&fvk, "mainnet", "-1").is_err());
+        assert!(address_at(&fvk, "mainnet", "seven").is_err());
+        assert!(address_at("00", "mainnet", "1").is_err(), "not a viewing key");
+        assert!(address_at(&fvk, "moonnet", "1").is_err());
+    }
+
     #[test]
     fn poll_text_hash_is_the_polls() {
         assert_eq!(poll_text_hash(&hex::encode(b"proposal")).unwrap(), hex::encode(kaspa_shielded_core::vote::text_hash(b"proposal")));
@@ -1242,5 +1365,24 @@ mod tests {
         let e = verify_and_sign_payment(&seed, "mainnet", &addr_on(Prefix::Mainnet), 1_000, 10_000, "00", "[]", "[]")
             .unwrap_err();
         assert!(e.contains("bundle_hex"), "{e}");
+    }
+
+    /// The memo variant runs the same recipient checks first, and refuses a memo no payment can
+    /// carry before anything else is read. (The re-encryption itself is tested where it lives,
+    /// in kaspa-shielded-core's payment_check and zkas-signer's verify_and_sign_with_memo.)
+    #[test]
+    fn verify_and_sign_payment_with_memo_checks_the_recipient_and_the_memo_size() {
+        let seed = "ab".repeat(32);
+        let e = verify_and_sign_payment_with_memo(&seed, "mainnet", &addr_on(Prefix::Testnet), 1_000, 10_000, "hi", "00", "[]", "[]")
+            .unwrap_err();
+        assert_eq!(e, "recipient address is for testnet but this wallet is on mainnet");
+        let e = verify_and_sign_payment_with_memo(&seed, "mainnet", &addr_on(Prefix::Mainnet), 1_000, 10_000, &"x".repeat(513), "00", "[]", "[]")
+            .unwrap_err();
+        assert_eq!(e, "the memo is 513 bytes; a payment carries at most 512");
+        let e = verify_and_sign_payment_with_memo(&seed, "mainnet", &addr_on(Prefix::Mainnet), 1_000, 10_000, &"x".repeat(512), "00", "[]", "[]")
+            .unwrap_err();
+        assert!(e.contains("bundle_hex"), "{e}");
+        assert_eq!(memo_field("").unwrap(), [0u8; 512]);
+        assert_eq!(&memo_field("é").unwrap()[..3], &[0xc3, 0xa9, 0]);
     }
 }
