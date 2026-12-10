@@ -412,6 +412,9 @@ fn parse43(hex_str: &str, name: &str) -> Result<[u8; 43], String> {
 /// for anything but the payment the user asked for: any lie fails a note or value
 /// commitment here, and a bundle that dodges the checks won't match the sighash this
 /// function signs. Returns `[{index, sig}]` JSON on success, or throws with the reason.
+///
+/// It does not check the recipient's ciphertext, which needs the memo: a server could write one
+/// its recipient never decrypts, or another memo. Prefer [`verify_and_sign_payment_with_memo`].
 #[wasm_bindgen]
 pub fn verify_and_sign_payment(
     seed_hex: &str,
@@ -419,6 +422,54 @@ pub fn verify_and_sign_payment(
     to_address: &str,
     amount_sompi: u64,
     max_fee_sompi: u64,
+    bundle_hex: &str,
+    disclosure_json: &str,
+    alphas_json: &str,
+) -> Result<String, String> {
+    verify_and_sign_payment_inner(seed_hex, network, to_address, amount_sompi, max_fee_sompi, None, bundle_hex, disclosure_json, alphas_json)
+}
+
+/// [`verify_and_sign_payment`], and the recipient's note must be exactly the disclosed note
+/// encrypted to them with `memo`: the memo text the payment was prepared with (what was sent to
+/// `/prepare`, byte for byte; "" for none). The device rebuilds that encryption from the
+/// disclosure, which ZIP 212 makes deterministic, so a server cannot sign off a payment its
+/// recipient would never find, or one carrying another memo (which routes deposits at some
+/// exchanges and shops). A memo over 512 bytes is refused, as walletd refuses it.
+#[wasm_bindgen]
+pub fn verify_and_sign_payment_with_memo(
+    seed_hex: &str,
+    network: &str,
+    to_address: &str,
+    amount_sompi: u64,
+    max_fee_sompi: u64,
+    memo: &str,
+    bundle_hex: &str,
+    disclosure_json: &str,
+    alphas_json: &str,
+) -> Result<String, String> {
+    verify_and_sign_payment_inner(seed_hex, network, to_address, amount_sompi, max_fee_sompi, Some(memo), bundle_hex, disclosure_json, alphas_json)
+}
+
+/// The 512-byte memo field a payment carries for `memo`, as walletd writes it: the text's bytes,
+/// zero-padded; "" is all zeros.
+fn memo_field(memo: &str) -> Result<[u8; 512], String> {
+    let b = memo.as_bytes();
+    if b.len() > 512 {
+        return Err(format!("the memo is {} bytes; a payment carries at most 512", b.len()));
+    }
+    let mut field = [0u8; 512];
+    field[..b.len()].copy_from_slice(b);
+    Ok(field)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_and_sign_payment_inner(
+    seed_hex: &str,
+    network: &str,
+    to_address: &str,
+    amount_sompi: u64,
+    max_fee_sompi: u64,
+    memo: Option<&str>,
     bundle_hex: &str,
     disclosure_json: &str,
     alphas_json: &str,
@@ -440,6 +491,7 @@ pub fn verify_and_sign_payment(
     // so the device binds the payment to the intended destination, and refuse an
     // address issued for another network.
     let to = recipient_on_network(network, to_address)?;
+    let memo = memo.map(memo_field).transpose()?;
 
     let bundle_bytes =
         hex::decode(bundle_hex.trim()).map_err(|_| "bundle_hex is not valid hex".to_string())?;
@@ -518,9 +570,11 @@ pub fn verify_and_sign_payment(
         amount: amount_sompi,
         max_fee: max_fee_sompi,
     };
-    let signatures = signer
-        .verify_and_sign(&genesis, &intent, &prepared)
-        .map_err(|e| e.to_string())?;
+    let signatures = match &memo {
+        Some(memo) => signer.verify_and_sign_with_memo(&genesis, &intent, memo, &prepared),
+        None => signer.verify_and_sign(&genesis, &intent, &prepared),
+    }
+    .map_err(|e| e.to_string())?;
     let out: Vec<SigOut> = signatures
         .into_iter()
         .map(|signature| SigOut {
@@ -1311,5 +1365,24 @@ mod tests {
         let e = verify_and_sign_payment(&seed, "mainnet", &addr_on(Prefix::Mainnet), 1_000, 10_000, "00", "[]", "[]")
             .unwrap_err();
         assert!(e.contains("bundle_hex"), "{e}");
+    }
+
+    /// The memo variant runs the same recipient checks first, and refuses a memo no payment can
+    /// carry before anything else is read. (The re-encryption itself is tested where it lives,
+    /// in kaspa-shielded-core's payment_check and zkas-signer's verify_and_sign_with_memo.)
+    #[test]
+    fn verify_and_sign_payment_with_memo_checks_the_recipient_and_the_memo_size() {
+        let seed = "ab".repeat(32);
+        let e = verify_and_sign_payment_with_memo(&seed, "mainnet", &addr_on(Prefix::Testnet), 1_000, 10_000, "hi", "00", "[]", "[]")
+            .unwrap_err();
+        assert_eq!(e, "recipient address is for testnet but this wallet is on mainnet");
+        let e = verify_and_sign_payment_with_memo(&seed, "mainnet", &addr_on(Prefix::Mainnet), 1_000, 10_000, &"x".repeat(513), "00", "[]", "[]")
+            .unwrap_err();
+        assert_eq!(e, "the memo is 513 bytes; a payment carries at most 512");
+        let e = verify_and_sign_payment_with_memo(&seed, "mainnet", &addr_on(Prefix::Mainnet), 1_000, 10_000, &"x".repeat(512), "00", "[]", "[]")
+            .unwrap_err();
+        assert!(e.contains("bundle_hex"), "{e}");
+        assert_eq!(memo_field("").unwrap(), [0u8; 512]);
+        assert_eq!(&memo_field("é").unwrap()[..3], &[0xc3, 0xa9, 0]);
     }
 }
